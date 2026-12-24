@@ -2877,6 +2877,24 @@ class Envs:
     # Opt-in: shard SAIL DSA TARGET_VERIFY indexer requests across attention-TP ranks,
     # gather logical TopK indices, and map through each rank's compact page table.
     SGLANG_SAIL_DSA_VERIFY_TP_SHARD = EnvBool(False)
+    # Opt-in: enable Kimi-K3.1 Mega DSA fused decode/verify on SAIL PPU SM89
+    # (fused Born-FP8 Q + FlashMLA H=96 D=576 Mega decode + adaptive FP8/BF16 w_vc).
+    SGLANG_SAIL_KIMI_MEGA_DSA = EnvBool(False)
+    # Token-count threshold below/equal to which Kimi Mega DSA emits channel512 FP8
+    # output for deep_gemm.fp8_einsum w_vc projection; above uses direct head-major BF16.
+    SGLANG_SAIL_KIMI_MEGA_WVC_FP8_MAX_T = EnvInt(384)
+    # Opt-in: pack Kimi-K3.1 DSA input projections (fused_qkv_a_proj_with_mqa,
+    # optional g_proj, indexer.wk, indexer.weights_proj) into one shared GEMM.
+    SGLANG_SAIL_KIMI_DSA_PACKED_PROJ = EnvBool(False)
+    # Use channel-wise FP8 W8A8 for packed Kimi-K3.1 DSA input projections when
+    # SGLANG_SAIL_KIMI_DSA_PACKED_PROJ is enabled on SAIL SM >= 89 with JIT DeepGEMM.
+    SGLANG_SAIL_KIMI_DSA_PACKED_FP8 = EnvBool(False)
+    # Use channel-wise FP8 W8A8 for DCP-replicated Kimi-K3.1 q_b_proj_qrep and fuse
+    # q_a_layernorm per-token FP8 quantization when SGLANG_SAIL_KIMI_MEGA_DSA is enabled.
+    SGLANG_SAIL_KIMI_MEGA_QB_FP8 = EnvBool(False)
+    # Diagnostic: raise instead of silently falling back when Kimi Mega DSA
+    # packed/FP8 paths miss expected stashes during decode/verify.
+    SGLANG_SAIL_KIMI_MEGA_STRICT = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 
