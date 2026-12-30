@@ -1455,8 +1455,103 @@ class KimiK3MoE(nn.Module):
             return self._latent_norm(latent)
         return self._latent_norm(tensor_model_parallel_all_reduce(latent))
 
-    def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    _SHARED_FP8_AG_MIN_GATHERED_TOKENS = 512
+
+    def _shared_expert_fp8_gather_mode(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[str]:
+        """Return 'per_token' or 'block128' if quant-before-all-gather is exact and worthwhile."""
+        if (
+            _is_npu
+            or _is_hip
+            or not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+            or hidden_states.shape[0] == 0
+            or get_forward().sp_active
+        ):
+            return None
         group = self._shared_experts_tp_group
+        if (
+            group is None
+            or group.world_size <= 1
+            or hidden_states.shape[0] * group.world_size
+            < self._SHARED_FP8_AG_MIN_GATHERED_TOKENS
+        ):
+            return None
+        mlp = self._shared_mlp
+        gate_up = getattr(mlp, "gate_up_proj", None)
+        qm = getattr(gate_up, "quant_method", None)
+        if qm is None:
+            return None
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        if not isinstance(qm, Fp8LinearMethod) or qm.use_mxfp8:
+            return None
+        if qm.block_quant:
+            if (
+                qm.use_npu_block_fp8
+                or qm.weight_block_size != [128, 128]
+                or hidden_states.shape[-1] % 128 != 0
+                or getattr(gate_up, "small_m_w8a16", False)
+                or getattr(qm.quant_config, "scale_fmt", None) == "ue8m0"
+            ):
+                return None
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
+                return None
+            return "block128"
+        weight_scale = getattr(gate_up, "weight_scale", None)
+        if (
+            qm.use_per_token_if_dynamic
+            and getattr(gate_up, "input_scale", None) is None
+            and weight_scale is not None
+            and weight_scale.numel() > 1
+        ):
+            return "per_token"
+        return None
+
+    def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor):
+        group = self._shared_experts_tp_group
+        fp8_mode = self._shared_expert_fp8_gather_mode(hidden_states)
+        if fp8_mode is not None:
+            local_2d = hidden_states.contiguous()
+            if fp8_mode == "block128":
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_group_quant_fp8,
+                )
+
+                x_fp8, x_scale = sglang_per_token_group_quant_fp8(local_2d, 128)
+            else:
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_quant_fp8,
+                )
+
+                x_fp8, x_scale = sglang_per_token_quant_fp8(local_2d)
+            x_fp8 = x_fp8.contiguous()
+            x_scale = x_scale.contiguous()
+            total_rows = x_fp8.shape[0] * group.world_size
+            with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+                gathered_fp8 = torch.empty(
+                    (total_rows, *x_fp8.shape[1:]),
+                    dtype=x_fp8.dtype,
+                    device=x_fp8.device,
+                )
+                gathered_scale = torch.empty(
+                    (total_rows, *x_scale.shape[1:]),
+                    dtype=x_scale.dtype,
+                    device=x_scale.device,
+                )
+            # Transport FP8 payload as raw uint8 bytes for broad collective compatibility.
+            group.all_gather_into_tensor(
+                gathered_fp8.view(torch.uint8), x_fp8.view(torch.uint8)
+            )
+            group.all_gather_into_tensor(gathered_scale, x_scale)
+            if fp8_mode == "block128":
+                return (gathered_fp8, gathered_scale)
+            return (gathered_fp8, gathered_scale, hidden_states.dtype)
+
         # The attention DP buffer spans the entire attention-TP replica.
         # Size this buffer from the subgroup's actual token shards instead.
         with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
@@ -1587,7 +1682,12 @@ class KimiK3MoE(nn.Module):
                 hidden_states.record_stream(self.alt_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
-                    shared_input.record_stream(self.alt_stream)
+                    if isinstance(shared_input, tuple):
+                        for t in shared_input:
+                            if isinstance(t, torch.Tensor):
+                                t.record_stream(self.alt_stream)
+                    else:
+                        shared_input.record_stream(self.alt_stream)
                 return
             if self._sbo_shared_overlap and not self._shared_serial:
                 current_stream = torch.cuda.current_stream()
