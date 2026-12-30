@@ -879,19 +879,43 @@ def coerce_integer_slot_indices(slots) -> Optional[torch.Tensor]:
     if isinstance(slots, int):
         return torch.tensor([slots], dtype=torch.int64)
     if isinstance(slots, (list, tuple)):
-        flat: list[int] = []
+        if not slots:
+            return torch.empty((0,), dtype=torch.int64)
+        tensor_elems: list[torch.Tensor] = []
+        has_cuda = False
         for elem in slots:
             if isinstance(elem, bool):
                 return None
             if isinstance(elem, int):
-                flat.append(elem)
-            elif isinstance(elem, torch.Tensor):
+                continue
+            if isinstance(elem, torch.Tensor):
                 if elem.dtype not in _INT_DTYPES or elem.numel() != 1:
                     return None
-                flat.append(int(elem.item()))
+                if elem.is_cuda:
+                    has_cuda = True
+                tensor_elems.append(elem)
             else:
                 return None
-        return torch.tensor(flat, dtype=torch.int64)
+        if not has_cuda:
+            flat = [
+                elem if isinstance(elem, int) else int(elem.item()) for elem in slots
+            ]
+            return torch.tensor(flat, dtype=torch.int64)
+        target_device = next(e.device for e in tensor_elems if e.is_cuda)
+        parts = [
+            (
+                elem.reshape(1).to(device=target_device, dtype=torch.int64)
+                if isinstance(elem, torch.Tensor) and elem.is_cuda
+                else torch.full(
+                    (1,),
+                    elem if isinstance(elem, int) else int(elem.item()),
+                    dtype=torch.int64,
+                    device=target_device,
+                )
+            )
+            for elem in slots
+        ]
+        return torch.cat(parts, dim=0)
     return None
 
 

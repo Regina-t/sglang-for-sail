@@ -109,10 +109,11 @@ class UnifiedMambaSlotAllocator:
         if slot_vec.numel() == 0:
             return slot_vec
         try:
-            valid = slot_vec[slot_vec >= 0]
-            if valid.numel() == 0:
-                return valid
-            return self.translate(valid.to(device=self._device))
+            slot_dev = slot_vec.to(device=self._device, dtype=torch.int64)
+            is_valid = slot_dev >= 0
+            safe_vids = torch.where(is_valid, slot_dev, 0)
+            phys = self.translate(safe_vids)
+            return torch.where(is_valid, phys, -1)
         except Exception:
             return None
 

@@ -1650,6 +1650,8 @@ class _LazyCommitSafeMambaSlotAllocator(MambaSlotAllocator):
         return self._kda_slot_translator(slots)
 
     def alloc(self, *args, **kwargs):
+        if not _has_pending_kda_lazy_or_events():
+            return super().alloc(*args, **kwargs)
         if not self._kda_clear_slots:
             _flush_pending_kda_for_slot_op(
                 self._kda_flush_device,
@@ -1666,13 +1668,16 @@ class _LazyCommitSafeMambaSlotAllocator(MambaSlotAllocator):
         return slots
 
     def free(self, free_index, *args, **kwargs):
-        _flush_pending_kda_for_slot_op(
-            self._kda_flush_device,
-            temporal=self._kda_temporal,
-            slots=(
-                self._to_physical_slots(free_index) if self._kda_clear_slots else None
-            ),
-        )
+        if _has_pending_kda_lazy_or_events():
+            _flush_pending_kda_for_slot_op(
+                self._kda_flush_device,
+                temporal=self._kda_temporal,
+                slots=(
+                    self._to_physical_slots(free_index)
+                    if self._kda_clear_slots
+                    else None
+                ),
+            )
         return super().free(free_index, *args, **kwargs)
 
     def clear(self, *args, **kwargs):
@@ -1997,11 +2002,14 @@ class HybridReqToTokenPool(ReqToTokenPool):
             alloc = getattr(self, "mamba_allocator", None)
         translate_fn = getattr(alloc, "translate", None)
         if callable(translate_fn):
+            if type(alloc).translate is MambaSlotAllocator.translate:
+                return slot_vec
             try:
-                valid = slot_vec[slot_vec >= 0]
-                if valid.numel() == 0:
-                    return valid
-                return translate_fn(valid.to(device=self.device))
+                slot_dev = slot_vec.to(device=self.device, dtype=torch.int64)
+                is_valid = slot_dev >= 0
+                safe_vids = torch.where(is_valid, slot_dev, 0)
+                phys = translate_fn(safe_vids)
+                return torch.where(is_valid, phys, -1)
             except Exception:
                 return None
         if (
@@ -2010,10 +2018,11 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ):
             return slot_vec
         try:
-            valid = slot_vec[slot_vec >= 0]
-            if valid.numel() == 0:
-                return valid
-            return self.translate_mamba_indices(valid.to(device=self.device))
+            slot_dev = slot_vec.to(device=self.device, dtype=torch.int64)
+            is_valid = slot_dev >= 0
+            safe_vids = torch.where(is_valid, slot_dev, 0)
+            phys = self.translate_mamba_indices(safe_vids)
+            return torch.where(is_valid, phys, -1)
         except Exception:
             return None
 

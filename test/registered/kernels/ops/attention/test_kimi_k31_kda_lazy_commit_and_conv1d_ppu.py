@@ -2190,6 +2190,178 @@ def test_win_a2_commit_m2b_last_lazy_none_with_captured_graph(monkeypatch):
     clear_captured_graph_lazy_state(device)
 
 
+def test_kda_slot_flush_and_translation_zero_sync(monkeypatch):
+    """Verify KDA slot alloc/free/translation/coercion never trigger CPU-GPU StreamSynchronize."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        clear_pending_lazy_commit_slots,
+        coerce_integer_slot_indices,
+        record_pending_lazy_commit,
+    )
+    from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+        drain_pending_kda_commit_events,
+        flush_pending_kda_commit,
+    )
+    from sglang.srt.mem_cache.memory_pool import (
+        HybridReqToTokenPool,
+        _LazyCommitSafeMambaSlotAllocator,
+    )
+    from sglang.srt.mem_cache.unified_memory_pool import UnifiedMambaSlotAllocator
+
+    monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
+    monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT_MIN_BS", "1")
+    monkeypatch.setenv("SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH", "1")
+
+    device = torch.device("cuda:0")
+    num_slots = 32
+    temporal = torch.zeros(
+        (2, num_slots, 4, 128, 128), dtype=torch.bfloat16, device=device
+    )
+    correction = torch.zeros(
+        (2, num_slots, 4, 4, 128), dtype=torch.float32, device=device
+    )
+    normkey = torch.zeros((2, num_slots, 4, 4, 128), dtype=torch.float32, device=device)
+    decay = torch.zeros((2, num_slots, 4, 4, 128), dtype=torch.float32, device=device)
+
+    pool = object.__new__(HybridReqToTokenPool)
+    pool.device = str(device)
+    translator_calls = []
+
+    def counting_translator(s):
+        translator_calls.append(s)
+        return pool._resolve_kda_physical_slots(s)
+
+    alloc = _LazyCommitSafeMambaSlotAllocator(
+        size=num_slots - 1,
+        device=str(device),
+        temporal=temporal,
+        clear_slots_in_table=True,
+        slot_translator=counting_translator,
+    )
+    pool.state = SimpleNamespace(slots=alloc)
+
+    # Ensure clean global state across all lazy-commit tables and pending events.
+    flush_pending_kda_commit(device)
+    drain_pending_kda_commit_events(device)
+    clear_pending_lazy_commit_slots(device, temporal=temporal, reset_all=True)
+
+    # Warm up allocator/caching-allocator paths before profiling.
+    warm_s = alloc.alloc(1)
+    alloc.free(warm_s)
+    translator_calls.clear()
+
+    # 1. Idle fast path: no pending lazy commits -> translator must not even be invoked.
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof_idle:
+        s = alloc.alloc(1)
+        alloc.free(s)
+    assert len(translator_calls) == 0
+    for evt in prof_idle.events():
+        assert "StreamSynchronize" not in (evt.name or "")
+        assert (evt.name or "") != "aten::nonzero"
+
+    # 2. Unified non-trivial v2p translation with mixed valid & -1 slots: exact & zero-sync.
+    v2p = torch.arange(num_slots, dtype=torch.int64, device=device).flip(0)
+    fake_mea = SimpleNamespace(
+        ids=SimpleNamespace(virtual_to_physical=v2p),
+        free=lambda idx, owned=False: None,
+        clear=lambda: None,
+    )
+    uni_alloc = UnifiedMambaSlotAllocator(
+        fake_mea,
+        device=str(device),
+        take=lambda n: torch.arange(1, n + 1, dtype=torch.int64, device=device),
+        fits=lambda n: True,
+        estimate=lambda: num_slots,
+        temporal=temporal,
+    )
+    uni_pool = object.__new__(HybridReqToTokenPool)
+    uni_pool.device = str(device)
+    uni_pool.state = SimpleNamespace(slots=uni_alloc)
+
+    mixed = torch.tensor([-1, 1, -1, 3], dtype=torch.int64, device=device)
+    expected = torch.tensor(
+        [-1, int(v2p[1].item()), -1, int(v2p[3].item())],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    cuda_scalar_list = [
+        torch.tensor(-1, dtype=torch.int64, device=device),
+        torch.tensor(2, dtype=torch.int64, device=device),
+    ]
+    mixed_host_cuda_list = [
+        -1,
+        torch.tensor(2, dtype=torch.int64, device=device),
+        torch.tensor(5, dtype=torch.int64),
+    ]
+    # Warm up torch.where / torch.full / torch.cat kernels before profiling.
+    _ = uni_pool._resolve_kda_physical_slots(mixed)
+    _ = coerce_integer_slot_indices(mixed_host_cuda_list)
+    torch.cuda.synchronize(device)
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof_uni:
+        out_pool = uni_pool._resolve_kda_physical_slots(mixed)
+        out_alloc = uni_alloc._translate_valid_kda_slots(mixed)
+        out_list = coerce_integer_slot_indices(cuda_scalar_list)
+        out_mixed_list = coerce_integer_slot_indices(mixed_host_cuda_list)
+    for evt in prof_uni.events():
+        assert "StreamSynchronize" not in (evt.name or "")
+        assert (evt.name or "") != "aten::nonzero"
+    assert torch.equal(out_pool, expected)
+    assert torch.equal(out_alloc, expected)
+    assert out_list is not None and out_list.is_cuda
+    assert torch.equal(
+        out_list, torch.tensor([-1, 2], dtype=torch.int64, device=device)
+    )
+    assert out_mixed_list is not None and out_mixed_list.is_cuda
+    assert torch.equal(
+        out_mixed_list, torch.tensor([-1, 2, 5], dtype=torch.int64, device=device)
+    )
+
+    # 3. Pending lazy commit + selective flush on free(mixed valid/-1 CUDA slots): zero-sync.
+    active = torch.arange(1, 5, dtype=torch.int64, device=device)
+    accepts = torch.full((4,), 2, dtype=torch.int32, device=device)
+    tracks = torch.full((4,), -1, dtype=torch.int64, device=device)
+    tsteps = torch.full((4,), -1, dtype=torch.int32, device=device)
+    free_mixed = torch.tensor([-1, 2], dtype=torch.int64, device=device)
+    try:
+        record_pending_lazy_commit(
+            temporal=temporal,
+            correction=correction,
+            normkey=normkey,
+            decay=decay,
+            indices=active,
+            accepts=accepts,
+            tracks=tracks,
+            steps=tsteps,
+        )
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ]
+        ) as prof_pending:
+            alloc.free(free_mixed)
+        assert len(translator_calls) == 1
+        for evt in prof_pending.events():
+            assert "StreamSynchronize" not in (evt.name or "")
+            assert (evt.name or "") != "aten::nonzero"
+    finally:
+        clear_pending_lazy_commit_slots(device, temporal=temporal, reset_all=True)
+        drain_pending_kda_commit_events(device)
+
+
 if __name__ == "__main__":
     import sys
 
