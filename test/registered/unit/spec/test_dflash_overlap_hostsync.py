@@ -302,5 +302,146 @@ class TestFilterBatchHostIndices(CustomTestCase):
         torch.testing.assert_close(a.future_indices, b.future_indices)
 
 
+class TestDFlashPrepareLengthStagingPool(CustomTestCase):
+    def _make_batch(self, committed_lens, allocated_lens, device="cpu", page_size=16):
+        reqs = []
+        for cl, al in zip(committed_lens, allocated_lens, strict=True):
+            kv = SimpleNamespace(
+                kv_committed_len=cl,
+                kv_allocated_len=al,
+                allocate_spec_decode=lambda n: None,
+            )
+            reqs.append(
+                SimpleNamespace(
+                    kv=kv,
+                    sampling_params=SimpleNamespace(top_k=50),
+                    decode_batch_idx=0,
+                )
+            )
+        return SimpleNamespace(
+            device=torch.device(device),
+            reqs=reqs,
+            req_pool_indices=torch.arange(len(reqs), dtype=torch.int64, device=device),
+            tree_cache=SimpleNamespace(
+                token_to_kv_pool_allocator=SimpleNamespace(page_size=page_size)
+            ),
+            req_to_token_pool=SimpleNamespace(row_width=4096),
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=page_size),
+            hisparse_coordinator=None,
+            batch_size=lambda: len(reqs),
+            maybe_evict_swa=lambda: None,
+        )
+
+    def test_fresh_instances_reuse_pooled_staging_and_no_aliasing(self):
+        from unittest import mock
+
+        from sglang.srt.speculative import dflash_info_v2
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        self.addCleanup(dflash_info_v2._PREPARE_LENGTH_STAGING_POOLS.clear)
+        self.addCleanup(dflash_info_v2._EMPTY_INT32_TENSORS.clear)
+        dflash_info_v2._PREPARE_LENGTH_STAGING_POOLS.clear()
+        dflash_info_v2._EMPTY_INT32_TENSORS.clear()
+
+        alloc_calls = []
+
+        def fake_alloc(*args, **kwargs):
+            alloc_calls.append(
+                (
+                    kwargs["num_needed_tokens"],
+                    kwargs["cur_kv_lens"].clone(),
+                    kwargs["nxt_kv_lens"].clone(),
+                    kwargs["cur_kv_lens_cpu"].clone(),
+                    kwargs["nxt_kv_lens_cpu"].clone(),
+                )
+            )
+
+        with (
+            mock.patch.object(
+                dflash_info_v2, "alloc_for_spec_decode", side_effect=fake_alloc
+            ),
+            mock.patch.object(
+                dflash_info_v2,
+                "_add_prealloc_pages",
+                side_effect=lambda b, t, n: (t, n),
+            ),
+            mock.patch.object(
+                dflash_info_v2,
+                "decode_alloc_targets",
+                side_effect=[
+                    ([16, 16], [16, 16], 0),  # step 0: no allocation needed
+                    ([16, 16], [32, 32], 32),  # step 1: allocates (creates slot 0)
+                    ([32, 32], [48, 48], 32),  # step 2: allocates (reuses slot 0)
+                ],
+            ),
+        ):
+            # Step 0: num_new_tokens == 0 skips staging pool allocation entirely.
+            b0 = self._make_batch([10, 12], [16, 16])
+            info0 = DFlashDraftInputV2.create_idle_input(torch.device("cpu"))
+            info0.prepare_for_decode(b0)
+            self.assertEqual(len(dflash_info_v2._PREPARE_LENGTH_STAGING_POOLS), 0)
+
+            # Step 1: num_new_tokens > 0 allocates 1 slot in the per-device pool.
+            b1 = self._make_batch([14, 15], [16, 16])
+            info1 = DFlashDraftInputV2.create_idle_input(torch.device("cpu"))
+            info1.prepare_for_decode(b1)
+            pool = dflash_info_v2._PREPARE_LENGTH_STAGING_POOLS["cpu"]
+            self.assertEqual(len(pool.slots), 1)
+            buf_id = id(pool.slots[0].cur_kv_lens_cpu_buf)
+
+            # Step 2: fresh DFlashDraftInputV2 reuses the exact same pooled buffers
+            # without mutating step 1's batch.seq_lens_cpu or info1.nxt_kv_lens_cpu.
+            b2 = self._make_batch([28, 30], [32, 32])
+            info2 = DFlashDraftInputV2.create_idle_input(torch.device("cpu"))
+            info2.prepare_for_decode(b2)
+            self.assertEqual(len(pool.slots), 1)
+            self.assertEqual(id(pool.slots[0].cur_kv_lens_cpu_buf), buf_id)
+
+        # Verify zero cross-step aliasing between step 1 and step 2 outputs.
+        self.assertEqual(b1.seq_lens_cpu.tolist(), [14, 15])
+        self.assertEqual(info1.nxt_kv_lens_cpu.tolist(), [32, 32])
+        self.assertEqual(b2.seq_lens_cpu.tolist(), [28, 30])
+        self.assertEqual(info2.nxt_kv_lens_cpu.tolist(), [48, 48])
+        # Verify GPU staging tensors received exact lengths on allocating steps.
+        self.assertEqual(alloc_calls[0][0], 0)
+        self.assertEqual(alloc_calls[1][1].tolist(), [16, 16])
+        self.assertEqual(alloc_calls[1][2].tolist(), [32, 32])
+        self.assertEqual(alloc_calls[2][1].tolist(), [32, 32])
+        self.assertEqual(alloc_calls[2][2].tolist(), [48, 48])
+
+    def test_pool_rotates_slots_when_in_flight_and_grows_capacity(self):
+        from sglang.srt.speculative.dflash_info_v2 import _PrepareLengthStagingPool
+
+        class FakeEvent:
+            def __init__(self, ready: bool):
+                self.ready = ready
+                self.waited = False
+
+            def query(self):
+                return self.ready
+
+            def synchronize(self):
+                self.waited = True
+                self.ready = True
+
+        pool = _PrepareLengthStagingPool(torch.device("cpu"), max_slots=2)
+        s0 = pool.acquire(4)
+        self.assertEqual(s0.cur_kv_lens_cpu_buf.numel(), 32)
+        ev0 = FakeEvent(ready=False)
+        s0.ready_event = ev0
+
+        # Slot 0 is in-flight -> pool must allocate slot 1 instead of clobbering slot 0.
+        s1 = pool.acquire(4)
+        self.assertIsNot(s0, s1)
+        ev1 = FakeEvent(ready=False)
+        s1.ready_event = ev1
+
+        # Both slots in-flight at max_slots=2 -> waits on oldest slot and grows capacity.
+        s2 = pool.acquire(40)
+        self.assertIs(s2, s0)
+        self.assertTrue(ev0.waited)
+        self.assertGreaterEqual(s2.cur_kv_lens_cpu_buf.numel(), 40)
+
+
 if __name__ == "__main__":
     unittest.main()
