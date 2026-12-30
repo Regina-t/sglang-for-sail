@@ -713,5 +713,111 @@ class TestSAILFlashMLASparseQ8Execution(CustomTestCase):
         self.assertTrue(torch.equal(cg_o, ref))
 
 
+class TestSAILFlashMLASparseQ8FusedConcatCast(CustomTestCase):
+    def test_prefill_and_decode_accept_prebuilt_fp8_without_redundant_copy(self):
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            forward_sail_flashmla_sparse_q8_decode,
+            forward_sail_flashmla_sparse_q8_prefill,
+        )
+
+        # Prefill: pre-cast contiguous FP8 q_all is passed straight through.
+        q_fp8 = torch.zeros((4, 96, 576), dtype=torch.float8_e4m3fn)
+        kv_fp8 = torch.zeros((64, 1, 576), dtype=torch.float8_e4m3fn)
+        idx = torch.zeros((4, 64), dtype=torch.int32)
+        seen_prefill = {}
+
+        def _fake_prefill(
+            q, kv, indices, sm_scale, d_v, attn_sink, topk_length, compute_aux
+        ):
+            seen_prefill["ptr"] = q.data_ptr()
+            seen_prefill["dtype"] = q.dtype
+            return (
+                torch.zeros((q.shape[0], q.shape[1], d_v), dtype=torch.bfloat16),
+                None,
+                None,
+            )
+
+        with patch(
+            "sglang.srt.hardware_backend.sail.attention.flash_mla.flash_mla_sparse_quantized_fwd",
+            side_effect=_fake_prefill,
+        ):
+            forward_sail_flashmla_sparse_q8_prefill(
+                q_all=q_fp8,
+                kv_cache=kv_fp8,
+                page_table_1=idx,
+                kv_dim=576,
+                sm_scale=0.1,
+                v_head_dim=512,
+            )
+        self.assertEqual(seen_prefill["dtype"], torch.float8_e4m3fn)
+        self.assertEqual(seen_prefill["ptr"], q_fp8.data_ptr())
+
+        # Decode: when q_all is already the q_graph_buf[:rows] FP8 slice, zero copy.
+        graph_buf = torch.zeros((8, 96, 576), dtype=torch.float8_e4m3fn)
+        q_slice = graph_buf[:4]
+        seen_decode = {}
+
+        def _fake_decode(q, kv, indices, sm_scale, d_v, attn_sink, topk_length):
+            seen_decode["ptr"] = q.data_ptr()
+            seen_decode["dtype"] = q.dtype
+            return (
+                torch.zeros((q.shape[0], q.shape[1], d_v), dtype=torch.bfloat16),
+                torch.zeros((q.shape[0], q.shape[1]), dtype=torch.float32),
+            )
+
+        with patch(
+            "sglang.srt.hardware_backend.sail.attention.flash_mla.flash_mla_sparse_quantized_decode_fwd",
+            side_effect=_fake_decode,
+        ):
+            forward_sail_flashmla_sparse_q8_decode(
+                q_all=q_slice,
+                kv_cache=kv_fp8,
+                page_table_1=idx,
+                kv_dim=576,
+                sm_scale=0.1,
+                v_head_dim=512,
+                q_graph_buf=graph_buf,
+            )
+        self.assertEqual(seen_decode["dtype"], torch.float8_e4m3fn)
+        self.assertEqual(seen_decode["ptr"], q_slice.data_ptr())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA/PPU device")
+    def test_concat_and_cast_q_fp8_bit_exact_and_graph_dst(self):
+        from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
+        from sglang.srt.layers.attention.dsa_backend import _concat_and_cast_q_fp8
+
+        device = torch.device("cuda")
+        for num_tokens, num_heads, rope_dim in (
+            (16, 96, 64),
+            (8, 12, 64),
+            (8, 96, 0),
+        ):
+            q_nope = torch.randn(
+                (num_tokens, num_heads, 512), dtype=torch.bfloat16, device=device
+            )
+            q_rope = torch.randn(
+                (num_tokens, num_heads, rope_dim), dtype=torch.bfloat16, device=device
+            )
+            ref = concat_mla_absorb_q_general(q_nope, q_rope).to(torch.float8_e4m3fn)
+
+            out_alloc = _concat_and_cast_q_fp8(q_nope, q_rope)
+            self.assertEqual(out_alloc.dtype, torch.float8_e4m3fn)
+            self.assertTrue(
+                torch.equal(out_alloc.view(torch.uint8), ref.view(torch.uint8))
+            )
+
+            buf = torch.empty(
+                (num_tokens + 4, num_heads, 512 + rope_dim),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            dst = buf[:num_tokens]
+            out_inplace = _concat_and_cast_q_fp8(q_nope, q_rope, out=dst)
+            self.assertEqual(out_inplace.data_ptr(), dst.data_ptr())
+            self.assertTrue(
+                torch.equal(out_inplace.view(torch.uint8), ref.view(torch.uint8))
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

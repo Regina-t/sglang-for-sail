@@ -457,8 +457,13 @@ def forward_sail_flashmla_sparse_q8_prefill(
     attn_sink: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run native PPU SM89 quantized sparse prefill over BF16 or raw FP8 KV."""
+    q_fp8 = (
+        q_all.contiguous()
+        if q_all.dtype == torch.float8_e4m3fn
+        else q_all.to(torch.float8_e4m3fn).contiguous()
+    )
     o, _, _ = flash_mla_sparse_quantized_fwd(
-        q=q_all.to(torch.float8_e4m3fn).contiguous(),
+        q=q_fp8,
         kv=kv_cache.view(-1, 1, kv_dim).contiguous(),
         indices=page_table_1.contiguous().unsqueeze(1),
         sm_scale=sm_scale,
@@ -491,7 +496,14 @@ def forward_sail_flashmla_sparse_q8_decode(
         and q_all.shape[1:] == q_graph_buf.shape[1:]
     ):
         q_fp8 = q_graph_buf[:rows]
-        q_fp8.copy_(q_all)
+        if not (
+            q_all.dtype == torch.float8_e4m3fn
+            and q_all.is_contiguous()
+            and q_all.data_ptr() == q_fp8.data_ptr()
+        ):
+            q_fp8.copy_(q_all)
+    elif q_all.dtype == torch.float8_e4m3fn:
+        q_fp8 = q_all.contiguous()
     else:
         q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
 

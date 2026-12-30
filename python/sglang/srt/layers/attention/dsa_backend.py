@@ -861,6 +861,50 @@ def _validate_flashmla_sparse_fp8_kv_backend(
             )
 
 
+def _can_fuse_concat_cast_q_fp8(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> bool:
+    nope_dim = q_nope.shape[-1]
+    rope_dim = q_rope.shape[-1]
+    return (
+        q_nope.is_cuda
+        and q_rope.is_cuda
+        and q_nope.dtype == torch.bfloat16
+        and q_rope.dtype == torch.bfloat16
+        and q_nope.ndim == 3
+        and q_rope.ndim == 3
+        and q_nope.stride(-1) == 1
+        and (rope_dim == 0 or q_rope.stride(-1) == 1)
+        and (out is None or (out.dtype == torch.float8_e4m3fn and out.stride(-1) == 1))
+        and nope_dim > 0
+        and (nope_dim & (nope_dim - 1)) == 0
+        and (rope_dim == 0 or (rope_dim & (rope_dim - 1)) == 0)
+    )
+
+
+def _concat_and_cast_q_fp8(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    num_tokens, num_heads, nope_dim = q_nope.shape
+    head_dim = nope_dim + q_rope.shape[-1]
+    if _can_fuse_concat_cast_q_fp8(q_nope, q_rope, out):
+        if out is None:
+            out = q_nope.new_empty(
+                (num_tokens, num_heads, head_dim), dtype=torch.float8_e4m3fn
+            )
+        return concat_and_cast_q_fp8_heads(out, q_nope, q_rope)
+    q_fp8 = concat_mla_absorb_q_general(q_nope, q_rope).to(torch.float8_e4m3fn)
+    if out is not None:
+        out.copy_(q_fp8)
+        return out
+    return q_fp8
+
+
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
     DeepseekSparseAttnBackendKPoolMixin,
@@ -3399,9 +3443,17 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+                if q_rope is not None:
+                    q_all = _concat_and_cast_q_fp8(
+                        q_nope,
+                        q_rope,
+                        out=self._select_sail_q8_q_graph_dst(
+                            q_nope.shape[0],
+                            q_nope.shape[1],
+                            q_nope.shape[2] + q_rope.shape[2],
+                        ),
+                    )
                 return self._forward_sail_flashmla_sparse_q8_decode(
                     q_all=q_all,
                     kv_cache=kv_cache,
@@ -3414,24 +3466,27 @@ class DeepseekSparseAttnBackend(
                     attn_sink=attn_sink,
                 )
 
-            # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
-            # its padding contract independently of the community helper's
-            # architecture-specific padding.
-            if (
-                _is_sail
-                and not self.kimi_k31
-                and dsa_impl != "flashmla_sparse_q8"
-                and layer.tp_q_head_num % self.flashmla_padding != 0
-            ):
-                assert self.flashmla_padding % layer.tp_q_head_num == 0
-                print_info_once(
-                    f"padding num_heads to {self.flashmla_padding} due to sparse attn kernel requirement"
-                )
-                q_padded = q_all.new_empty(
-                    (q_all.shape[0], self.flashmla_padding, q_all.shape[2])
-                )
-                q_padded[:, : layer.tp_q_head_num, :] = q_all
-                q_all = q_padded
+            if dsa_impl != "flashmla_sparse_q8":
+                if q_rope is not None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+
+                # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
+                # its padding contract independently of the community helper's
+                # architecture-specific padding.
+                if (
+                    _is_sail
+                    and not self.kimi_k31
+                    and layer.tp_q_head_num % self.flashmla_padding != 0
+                ):
+                    assert self.flashmla_padding % layer.tp_q_head_num == 0
+                    print_info_once(
+                        f"padding num_heads to {self.flashmla_padding} due to sparse attn kernel requirement"
+                    )
+                    q_padded = q_all.new_empty(
+                        (q_all.shape[0], self.flashmla_padding, q_all.shape[2])
+                    )
+                    q_padded[:, : layer.tp_q_head_num, :] = q_all
+                    q_all = q_padded
 
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 # A shared-KV consumer's provider has already written the current rows.
@@ -3542,6 +3597,8 @@ class DeepseekSparseAttnBackend(
                     forward_sail_flashmla_sparse_q8_prefill,
                 )
 
+                if q_rope is not None:
+                    q_all = _concat_and_cast_q_fp8(q_nope, q_rope)
                 return forward_sail_flashmla_sparse_q8_prefill(
                     q_all=q_all,
                     kv_cache=kv_cache,
@@ -3552,6 +3609,8 @@ class DeepseekSparseAttnBackend(
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
                 )
+            if dsa_impl == "flashmla_sparse_q8" and q_rope is not None:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail:
                 return self._forward_flashmla_sparse(
                     q_all=q_all,
@@ -3797,7 +3856,15 @@ class DeepseekSparseAttnBackend(
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
             if q_all is None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                q_all = _concat_and_cast_q_fp8(
+                    q_nope,
+                    q_rope,
+                    out=self._select_sail_q8_q_graph_dst(
+                        q_nope.shape[0],
+                        q_nope.shape[1],
+                        q_nope.shape[2] + q_rope.shape[2],
+                    ),
+                )
             return self._forward_sail_flashmla_sparse_q8_decode(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -4240,6 +4307,19 @@ class DeepseekSparseAttnBackend(
         out[:, :width].copy_(topk_indices)
         return out
 
+    def _select_sail_q8_q_graph_dst(
+        self, num_tokens: int, num_heads: int, head_dim: int
+    ) -> Optional[torch.Tensor]:
+        buf = self._sail_q8_q_graph_buf
+        if (
+            buf is not None
+            and num_tokens <= buf.shape[0]
+            and buf.shape[1] == num_heads
+            and buf.shape[2] == head_dim
+        ):
+            return buf[:num_tokens]
+        return None
+
     def _forward_sail_flashmla_sparse_q8_decode(
         self,
         q_all: torch.Tensor,
@@ -4398,8 +4478,8 @@ class DeepseekSparseAttnBackend(
             )
             concat_and_cast_q_fp8_pad(q_fp8, q_nope, q_rope, num_heads)
         else:
-            # Generic fallback for non-power-of-two head counts.
-            q_fp8 = concat_mla_absorb_q_general(q_nope, q_rope).to(torch.float8_e4m3fn)
+            # Non-power-of-two head counts: fuse concat + bf16->fp8 cast.
+            q_fp8 = _concat_and_cast_q_fp8(q_nope, q_rope)
 
         # Identity per-tensor scale, cached: creating it per call is a
         # host->device copy that synchronizes the stream.
